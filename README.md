@@ -4,15 +4,14 @@ An easy app storage provider for Rust.
 
 ## Overview
 
-Abseil provides a simple API to persist application state to platform-specific data directories. It handles serialization/deserialization with backward-compatible support for legacy wrapped payloads.
+Abseil provides a simple API to persist application state to platform-specific data directories, with atomic writes and optional cross-process locking.
 
 ## Features
 
 - **Simple API**: `Provider::builder("app").build()?.store(state)` / `provider.load()`
 - **Platform-aware**: Uses OS-specific data directories via the `directories` crate
-- **Configurable**: Custom filenames, pretty-printing, config vs data directory, explicit paths
-- **Format support**: JSON (default) or TOML serialization
-- **Legacy support**: Automatic fallback to `persist.json` for backward compatibility
+- **Configurable**: Custom filenames, pretty or compact output, config vs data directory, explicit paths
+- **Format support**: JSON (default) and/or TOML, chosen per provider
 - **Display**: `Provider` and `Location` implement `Display` for easy path printing
 - **Optional locking**: Advisory cross-process file locking via the opt-in `locking` feature
 
@@ -67,8 +66,73 @@ let provider = Provider::builder("my-app")
 
 ## Serialization Formats
 
-- **JSON** (default): `serde_json`
-- **TOML**: Enable with `features = ["toml"]` (must disable default JSON feature)
+- **JSON** (`json` feature, on by default): `serde_json`, stored as `storage.json`
+- **TOML** (`toml` feature): `toml`, stored as `storage.toml`
+
+Enable either or both. JSON is the default format when the `json` feature is
+on; otherwise TOML is. With both enabled, choose per provider:
+
+```rust
+# #[cfg(feature = "toml")]
+# fn toml_provider() -> abseil::Result<()> {
+use abseil::Provider;
+
+let provider = Provider::builder("my-app")
+    .toml()
+    .build()?;
+# Ok(())
+# }
+```
+
+For a TOML-only build, use `default-features = false, features = ["toml"]`.
+At least one of the two features must be enabled.
+
+## Changing Your State Type
+
+Adding a field to a saved struct is the most common way app state changes, and
+by default it breaks every file saved before the change: serde reports the new
+field as missing. Put `#[serde(default)]` on the struct (it needs a `Default`
+impl) so that fields absent from an older file are filled in from
+`Default::default()`:
+
+```rust
+# use serde::{Deserialize, Serialize};
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    volume: u8,
+    // Added later: older files don't have it, so it comes from Settings::default().
+    theme: String,
+}
+```
+
+`load_or_default()` falls back to the default **only when there is no storage
+file**. A file that exists but can't be parsed returns `Error::Serialization`,
+so a careless change to the state type never quietly replaces a user's saved
+settings. To recover deliberately, match on that error:
+
+```rust,no_run
+use abseil::{Error, Provider};
+# use serde::{Deserialize, Serialize};
+#
+# #[derive(Default, Serialize, Deserialize)]
+# #[serde(default)]
+# struct Settings { volume: u8 }
+
+let provider = Provider::builder("my-app").build()?;
+let settings: Settings = match provider.load_or_default() {
+    Ok(settings) => settings,
+    Err(Error::Serialization { path, source }) => {
+        // Keep the unreadable file for the user instead of overwriting it.
+        std::fs::rename(&path, path.with_extension("bak"))?;
+        eprintln!("saved settings could not be read ({source}); using defaults");
+        Settings::default()
+    }
+    Err(e) => return Err(e.into()),
+};
+#
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
 
 ## Concurrent Access
 
@@ -116,13 +180,76 @@ process death, and advisory—writers that don't take the lock are unaffected.
 
 ## Platform Directories
 
-| OS      | Data Directory                              | Config Directory                            |
-|---------|---------------------------------------------|---------------------------------------------|
-| Linux   | `~/.local/share/my-app/`                    | `~/.config/my-app/`                         |
-| macOS   | `~/Library/Application Support/my-app/`     | `~/Library/Application Support/my-app/`     |
-| Windows | `C:\Users\{user}\AppData\Local\my-app\`    | `C:\Users\{user}\AppData\Roaming\my-app\`  |
+Most paths come from the [`directories`](https://docs.rs/directories) crate. For
+`Provider::builder("My App").with_qualifier("com").with_organization("Example")`:
 
-## Changes since 0.4.0
+| OS      | Data directory (default)                              | Config directory (`use_config_dir()`)                   |
+|---------|-------------------------------------------------------|---------------------------------------------------------|
+| Linux   | `~/.local/share/myapp/`                               | `~/.config/myapp/`                                      |
+| macOS   | `~/Library/Application Support/com.Example.My-App/`   | `~/.config/myapp/`                                      |
+| Windows | `C:\Users\{user}\AppData\Roaming\Example\My App\data\` | `C:\Users\{user}\AppData\Roaming\Example\My App\config\` |
+
+- **Linux** uses only the application name, lowercased with whitespace removed
+  (`My App` → `myapp`), and honors `$XDG_DATA_HOME` / `$XDG_CONFIG_HOME`.
+- **macOS** config follows the Linux convention—`~/.config/myapp/`, or
+  `$XDG_CONFIG_HOME/myapp/` when that is set—so config files live where
+  command-line users expect them, with no spaces in the path. The data directory
+  joins the non-empty parts with dots and replaces spaces in the organization
+  and application with hyphens.
+- **Windows** uses the organization and application (no qualifier), under
+  `AppData\Roaming`, with `data` and `config` subdirectories.
+
+`provider.location()` and `provider.file_path()` report the resolved paths at runtime.
+
+Output is pretty-printed by default in the config directory, since config files
+are meant to be read and edited, and compact everywhere else. Call `.pretty()`
+or `.compact()` on the builder to choose explicitly.
+
+## Changes in 0.6.0
+
+### Breaking changes
+
+- **The legacy `persist.json` fallback is gone**, along with support for the
+  wrapped `{"state": ...}` payloads that 0.4 and earlier wrote. `load()` reads
+  only the configured storage file. To upgrade from 0.4 or earlier, load and
+  store once with 0.5, or rename `persist.json` and unwrap its `state` field.
+- `load()` reports a storage file that can't be parsed as
+  `Error::Serialization` (previously `Error::IO` with kind `InvalidData`), and
+  the error describes the actual problem rather than a missing `state` field.
+  Converting to `io::Error` still yields `InvalidData`.
+- Errors name the file they're about: `Error::IO` and `Error::Serialization`
+  are now `{ path, source }` struct variants, and display as
+  `<path>: <message>`. `Error::Serialization`'s `source` is a
+  `Box<dyn std::error::Error + Send + Sync>`; use `downcast_ref` to reach
+  `serde_json::Error` or the `toml` error types. The `From<io::Error>` and
+  `From<serde_json::Error>` impls for `Error` were removed. Converting an
+  `Error` to `io::Error` keeps the kind and the path in the message.
+- The format is chosen at runtime. Enabling both `json` and `toml` is now
+  supported (select with `.json()` / `.toml()` on the builder) instead of
+  silently meaning JSON.
+  Building with neither is a clear compile error.
+- **On macOS, `use_config_dir()` now means `~/.config/<app>/`** (or
+  `$XDG_CONFIG_HOME/<app>/`) instead of `~/Library/Application Support/<id>/`,
+  where `<app>` is the application name lowercased with whitespace removed.
+  Existing files are migrated automatically: on the next `load()` or
+  `store()`, the old file is moved to the new location, its `.lock` sidecar is
+  deleted, and the old directory is removed if that leaves it empty. Migration
+  is best effort and never fails a call; if the file can't be moved, `load()`
+  reads it from the old location. This migration will be removed in a future
+  release (0.7 or 0.8).
+- `use_config_dir()` now defaults to pretty output; other providers remain
+  compact. Use `.compact()` to opt out.
+- Declares `rust-version = "1.85"` (the `locking` feature needs 1.89).
+
+### New features
+
+- `ProviderBuilder::json()` and `ProviderBuilder::toml()` select the format.
+- `ProviderBuilder::compact()`, the counterpart to `pretty()`.
+- `Location` is now exported as `abseil::Location`.
+- `Provider::file_path()` returns the full path of the storage file.
+- `Error` implements `source()`, so error reporters can follow the cause chain.
+
+## Changes in 0.5
 
 ### Breaking changes
 

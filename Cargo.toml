@@ -1,7 +1,8 @@
 [package]
 name = "abseil"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
+rust-version = "1.85"
 description = "An easy app storage provider."
 homepage = "https://github.com/archer884/abseil"
 repository = "https://github.com/archer884/abseil"
@@ -19,6 +20,8 @@ toml = { version = "1.1.2", optional = true }
 
 [features]
 default = ["json"]
+# Enable one or both formats; choose per provider with `.json()` / `.toml()` on the builder.
 json = ["dep:serde_json"]
 toml = ["dep:toml"]
+# Advisory cross-process file locking. Requires Rust 1.89 (`File::lock`).
 locking = []
