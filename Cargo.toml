@@ -4,7 +4,6 @@ version = "0.6.0"
 edition = "2024"
 rust-version = "1.85"
 description = "An easy app storage provider."
-homepage = "https://github.com/archer884/abseil"
 repository = "https://github.com/archer884/abseil"
 license = "MIT/Apache-2.0"
 
